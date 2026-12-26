@@ -27,6 +27,7 @@ export const PLANS = {
       "Email review requests",
       "Full feedback history",
       "AI-assisted response drafts",
+      "Google review reply queue with drafts",
       "Additional location links",
       "CSV export",
       "Email support",
