@@ -66,3 +66,46 @@ describe("Google review reply queue", () => {
     expect(topicOf("left a mess")).toBe("cleanliness")
   })
 })
+
+describe("review queue fixes", () => {
+  it("merges a Takeout export split across several reviews files", async () => {
+    const { mergeReviewFiles, parseReviews } = await import("@/lib/google-reply-queue")
+    const a = JSON.stringify({ reviews: [{ reviewId: "a", starRating: "FIVE", comment: "Great" }] })
+    const b = JSON.stringify({ reviews: [{ reviewId: "b", starRating: "ONE", comment: "Late" }] })
+    expect(parseReviews(mergeReviewFiles([a, b])).map((r) => r.id)).toEqual(["a", "b"])
+    expect(() => mergeReviewFiles([a, "Name,Rating\nPat,5"])).toThrow(/not both/)
+  })
+
+  it("keeps the reviewer's own words when Google puts the translation first", async () => {
+    const { originalComment } = await import("@/lib/google-reply-queue")
+    expect(originalComment("Muy tarde (Translated by Google) Very late")).toBe("Muy tarde")
+    expect(originalComment("(Translated by Google) Very late\n\n(Original)\nMuy tarde")).toBe("Muy tarde")
+  })
+
+  it("treats unknown reply statuses and placeholder replies as not answered", async () => {
+    const { reviewsFromCsv } = await import("@/lib/google-reply-queue")
+    const rows = reviewsFromCsv("Name,Rating,Review,Status,Owner reply\nPat,2,Late,pending,\nSam,3,Slow,,N/A\nJo,4,Fine,,Thanks Jo")
+    expect(rows.map((r) => r.replied)).toEqual([null, false, true])
+  })
+
+  it("catches word endings for urgent complaints and ignores a reviewer named Bill", async () => {
+    const { isUrgent, topicOf } = await import("@/lib/google-reply-queue")
+    expect(isUrgent("They were threatening me")).toBe(true)
+    expect(isUrgent("My tools were stolen")).toBe(true)
+    expect(topicOf("Bill was so friendly and helpful")).toBe("staff")
+    expect(topicOf("The bill was double the quote")).toBe("price")
+  })
+
+  it("builds themes from critical reviews only, keeps different ratings apart, and respects privacy mode", async () => {
+    const { buildQueue } = await import("@/lib/google-reply-queue")
+    const praise = ["a", "b", "c"].map((id) => ({ id: `row-${id}`, author: "Pat", rating: 5, text: "Friendly staff", postedAt: null, replied: true, location: "" }))
+    const q = buildQueue([
+      ...praise,
+      { id: "row-1", author: "Kim", rating: 1, text: "", postedAt: "2026-12-01T00:00:00.000Z", replied: false, location: "" },
+      { id: "row-2", author: "Kim", rating: 5, text: "", postedAt: "2026-12-01T00:00:00.000Z", replied: false, location: "" },
+    ], { privacySensitive: true, now: new Date("2026-12-26T00:00:00.000Z") })
+    expect(q.themes).toEqual([])
+    expect(q.duplicates).toBe(0)
+    expect(q.queue.every((item) => !/choosing|visit/.test(item.drafts.join(" ")))).toBe(true)
+  })
+})
