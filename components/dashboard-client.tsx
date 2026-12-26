@@ -18,6 +18,7 @@ import { AnalyticsView } from "@/components/analytics-view"
 import { QRCodeGenerator } from "@/components/qr-code-generator"
 import { DashboardShareKit } from "@/components/dashboard/share-kit"
 import { ReviewMonitoringView } from "@/components/review-monitoring-view"
+import { GoogleReplyQueueView } from "@/components/google-reply-queue-view"
 import { OnboardingTour } from "@/components/onboarding-tour"
 import { PendingReviewLinkSave } from "@/components/dashboard/pending-review-link"
 import { ProfessionalUpgrade } from "@/components/professional-upgrade"
@@ -256,12 +257,21 @@ export default function DashboardClient({ business: initialBusiness, user, demoM
               />
             )}
             {activeTab === "monitoring" && (
-              <ReviewMonitoringView
-                feedbacks={feedbacks}
-                googleLink={settings.googleLink}
-                facebookLink={settings.facebookLink}
-                yelpLink={settings.yelpLink}
-              />
+              <div className="space-y-10">
+                <ReviewMonitoringView
+                  feedbacks={feedbacks}
+                  googleLink={settings.googleLink}
+                  facebookLink={settings.facebookLink}
+                  yelpLink={settings.yelpLink}
+                />
+                <div className="max-w-6xl">
+                  <GoogleReplyQueueView
+                    isPremium={settings.isPremium}
+                    businessName={settings.businessName}
+                    onUpgrade={() => setActiveTab("billing")}
+                  />
+                </div>
+              </div>
             )}
             {activeTab === "settings" && (
               <>
