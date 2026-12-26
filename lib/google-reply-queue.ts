@@ -99,8 +99,15 @@ function parseReplied(value: unknown): boolean | null {
   const raw = String(value ?? "").trim().toLowerCase()
   if (!raw) return null
   if (["no", "n", "false", "0", "unreplied", "unanswered", "none", "not replied"].includes(raw)) return false
-  if (["yes", "y", "true", "1", "replied", "answered"].includes(raw)) return true
-  return raw.length > 0 // a reply text counts as replied
+  if (["yes", "y", "true", "1", "replied", "answered", "responded"].includes(raw)) return true
+  return null // anything else (pending, draft, a typo) is unknown, so it goes to "check in Google"
+}
+
+/** Placeholder text in an owner-reply column ("-", "N/A", "No") is not a real reply. */
+const PLACEHOLDER_REPLY = /^(-+|n\/?a|na|none|no|nil|null|tbd|pending|\.)$/i
+
+function replyFromText(replyText: string): boolean {
+  return !PLACEHOLDER_REPLY.test(replyText.trim())
 }
 
 const HEADER_ALIASES: Record<keyof Omit<QueueReview, "replied"> | "replied" | "reply", string[]> = {
@@ -137,7 +144,7 @@ export function reviewsFromCsv(text: string): QueueReview[] {
       rating: parseRating(at(row, col.rating)),
       text: at(row, col.text),
       postedAt: parseDate(at(row, col.postedAt)),
-      replied: status ? parseReplied(status) : replyText ? true : col.reply >= 0 ? false : null,
+      replied: status ? parseReplied(status) : replyText ? replyFromText(replyText) : col.reply >= 0 ? false : null,
       location: at(row, col.location),
     }
   })
@@ -161,11 +168,46 @@ export function reviewsFromGbpJson(text: string): QueueReview[] {
     id: String(r.reviewId || r.name || `review-${index + 1}`),
     author: r.reviewer?.displayName ?? "",
     rating: parseRating(r.starRating),
-    text: (r.comment ?? "").replace(/\(Translated by Google\)[\s\S]*$/, "").trim(),
+    text: originalComment(r.comment ?? ""),
     postedAt: parseDate(r.createTime),
     replied: Boolean(r.reviewReply?.comment),
     location: "",
   }))
+}
+
+/**
+ * Google adds machine translations to a review's comment in two layouts:
+ *   "<original> (Translated by Google) <translation>"
+ *   "(Translated by Google) <translation> (Original) <original>"
+ * Keep the reviewer's own words in either case.
+ */
+export function originalComment(comment: string): string {
+  const original = comment.match(/\(Original\)([\s\S]*)$/)
+  if (original && original[1].trim()) return original[1].trim()
+  const before = comment.replace(/\(Translated by Google\)[\s\S]*$/, "").trim()
+  return before || comment.replace(/\(Translated by Google\)/g, "").trim()
+}
+
+/**
+ * A Google Takeout export splits reviews across reviews.json, reviews-1.json, reviews-2.json and so on.
+ * Merges several uploaded JSON files into one list so none are left out. CSVs are joined by header.
+ */
+export function mergeReviewFiles(texts: string[]): string {
+  const files = texts.map((t) => t.replace(/^\uFEFF/, "").trim()).filter(Boolean)
+  if (files.length <= 1) return files[0] ?? ""
+  const isJson = (t: string) => t.startsWith("{") || t.startsWith("[")
+  if (files.every(isJson)) {
+    const reviews: GbpReview[] = []
+    for (const file of files) {
+      const data = JSON.parse(file) as { reviews?: GbpReview[] } | GbpReview[]
+      reviews.push(...(Array.isArray(data) ? data : Array.isArray(data.reviews) ? data.reviews : []))
+    }
+    return JSON.stringify({ reviews }, null, 1)
+  }
+  if (files.some(isJson)) throw new Error("Upload either JSON files or CSV files, not both at once.")
+  const [first, ...rest] = files
+  const header = first.split(/\r?\n/, 1)[0]
+  return [first, ...rest.map((csv) => (csv.split(/\r?\n/, 1)[0] === header ? csv.slice(header.length).replace(/^\r?\n/, "") : csv))].join("\n")
 }
 
 export function parseReviews(text: string): QueueReview[] {
@@ -181,14 +223,14 @@ export function parseReviews(text: string): QueueReview[] {
 const TOPIC_WORDS: Record<Exclude<ReplyTopic, "none">, RegExp> = {
   quality: /\b(quality|broke|broken|leak(s|ing|ed)?|redo|sloppy|fixed it|workmanship|didn'?t work|stopped working|great work|excellent work)\b/i,
   wait: /\b(wait(ed|ing)?|late|on time|no[- ]show|hours? late|took forever|delay(ed)?|schedul(e|ing)|appointment)\b/i,
-  price: /\b(price|pricing|expensive|overcharg\w*|bill(ed)?|cost|quote|fee|cheap|fair price|charged)\b/i,
+  price: /\b(price|pricing|expensive|overcharg\w*|billed|billing|invoice[ds]?|cost|quote|fee|cheap|fair price|charged)\b|\b(the|my|our|final) bill\b/i,
   communication: /\b(call(ed)? back|never called|no response|didn'?t answer|communicat\w*|text(ed)?|email(ed)?|update(s|d)?|voicemail)\b/i,
   cleanliness: /\b(clean(ed|ing|up)?|mess(y)?|dirty|trash|debris|dust)\b/i,
   staff: /\b(rude|staff|tech(nician)?|employee|manager|attitude|friendly|polite|helpful|nice guy|crew)\b/i,
 }
 
 /** Concrete privacy, safety or discrimination complaints: the owner handles these today, whatever their age. */
-const URGENT = /\b(threat(en(ed)?)?|assault(ed)?|injur(ed|y)|hurt me|unsafe|danger(ous)?|police|harass(ed|ment)?|racis[mt]|discriminat\w*|because i('| a)m (black|gay|disabled|a woman)|shared my (photo|data|info)|recorded me|posted my|my (address|number) online|stole|theft)\b/i
+const URGENT = /\b(threat\w*|assault\w*|injur\w*|hurt me|unsafe|danger(ous)?|police|harass\w*|racis[mt]\w*|discriminat\w*|because i('| a)m (black|gay|disabled|a woman)|shared my (photo|data|info)|recorded me|posted my|my (address|number) online|stole|stolen|steal(ing)?|theft)\b/i
 
 /** The topic with the most matching words; ties go to the earlier topic in TOPIC_WORDS. */
 export function topicOf(text: string): ReplyTopic {
@@ -225,7 +267,9 @@ export function buildQueue(
   const reviews: QueueReview[] = []
   let duplicates = 0
   for (const r of input) {
-    const key = r.id && !/^(row|review)-\d+$/.test(r.id) ? `${r.location}|${r.id}` : `${r.author}|${r.postedAt}|${r.text}`
+    const key = r.id && !/^(row|review)-\d+$/.test(r.id)
+      ? `${r.location}|${r.id}`
+      : `${r.location}|${r.author}|${r.rating}|${r.postedAt}|${r.text}`
     if (seen.has(key)) {
       duplicates += 1
       continue
@@ -271,7 +315,7 @@ export function buildQueue(
       overdue: r.postedAt ? now - Date.parse(r.postedAt) > target * 3_600_000 : false,
       topic,
       urgent,
-      drafts: r.text ? drafts : ratingOnlyDrafts(r.author, r.rating, options.businessName, options.signOff),
+      drafts: r.text ? drafts : ratingOnlyDrafts(r.author, r.rating, options.businessName, options.signOff, options.privacySensitive),
     })
   }
 
@@ -280,8 +324,9 @@ export function buildQueue(
   const urgent = open.filter((item) => item.urgent).sort(order)
   const queue = open.filter((item) => !item.urgent).sort(order)
 
-  // Themes across every review with text, replied or not. Three or more makes it recurring.
-  const withText = reviews.filter((r) => r.text)
+  // Recurring complaints across every critical review with text (3 stars or fewer), replied or not.
+  // Praise is left out so "friendly staff" in five-star reviews never shows up as a staff problem.
+  const withText = reviews.filter((r) => r.text && r.rating !== null && r.rating <= 3)
   const byTopic = new Map<ReplyTopic, string[]>()
   for (const r of withText) {
     const t = topicOf(r.text)
@@ -310,10 +355,17 @@ function urgentDrafts(author: string, business = "", contact = "", signOff = "")
   ]
 }
 
-function ratingOnlyDrafts(author: string, rating: number | null, business = "", signOff = ""): [string, string] {
+function ratingOnlyDrafts(author: string, rating: number | null, business = "", signOff = "", privacy = false): [string, string] {
   const hi = firstName(author) ? `Hi ${firstName(author)},` : "Hi,"
   const name = business.trim() || "us"
   const end = signOff.trim() ? `\n\n${signOff.trim()}` : ""
+  // Privacy mode: never confirm that the reviewer was a customer, patient or client.
+  if (privacy) {
+    return [
+      `${hi} thank you for taking the time to leave a rating for ${name}.${end}`,
+      `${hi} thank you for your rating. We welcome feedback any time.${end}`,
+    ]
+  }
   if ((rating ?? 0) >= 4) return [`${hi} thank you for the stars and for choosing ${name}.${end}`, `${hi} thank you for rating ${name}.${end}`]
   return [
     `${hi} thank you for the rating. If you are willing, we would like to hear what we could have done better.${end}`,

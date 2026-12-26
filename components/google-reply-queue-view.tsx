@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react"
 import { AlertTriangle, Check, Clipboard, ExternalLink, Lock, Upload } from "lucide-react"
-import { buildQueue, DEFAULT_TARGET_HOURS, parseReviews, SAMPLE_CSV, type QueueItem } from "@/lib/google-reply-queue"
+import { buildQueue, DEFAULT_TARGET_HOURS, mergeReviewFiles, parseReviews, SAMPLE_CSV, type QueueItem } from "@/lib/google-reply-queue"
 
 interface GoogleReplyQueueViewProps {
   isPremium: boolean
@@ -86,16 +86,20 @@ export function GoogleReplyQueueView({ isPremium, businessName, onUpgrade }: Goo
     }
   }, [raw, businessName, contact, signOff, privacySensitive, targetHours])
 
-  const loadFile = (file: File | undefined) => {
-    if (!file) return
-    if (file.size > 5_000_000) {
-      setError("That file is over 5 MB. Export fewer reviews at a time.")
+  const loadFiles = async (list: FileList | null) => {
+    const files = Array.from(list ?? [])
+    if (!files.length) return
+    if (files.reduce((sum, file) => sum + file.size, 0) > 20_000_000) {
+      setError("Those files are over 20 MB together. Upload fewer at a time.")
       return
     }
     setError("")
-    const reader = new FileReader()
-    reader.onload = () => setRaw(String(reader.result ?? ""))
-    reader.readAsText(file)
+    try {
+      // Google Takeout splits reviews into reviews.json, reviews-1.json, …: pick them all at once.
+      setRaw(mergeReviewFiles(await Promise.all(files.map((file) => file.text()))))
+    } catch (err) {
+      setError(err instanceof Error && err.message.startsWith("Upload") ? err.message : "Those files could not be read.")
+    }
   }
 
   if (!isPremium) {
@@ -129,8 +133,8 @@ export function GoogleReplyQueueView({ isPremium, businessName, onUpgrade }: Goo
       <div>
         <h2 className="text-xl font-bold text-slate-900">Google review reply queue</h2>
         <p className="text-sm text-slate-500">
-          Paste a CSV of your reviews (Name, Rating, Date, Review, Owner reply), or upload the reviews file from your Google
-          profile export. It stays in your browser. Nothing is posted: copy each draft, read it, and reply in Google.
+          Paste a CSV of your reviews (Name, Rating, Date, Review, Owner reply), or upload the reviews files from your Google
+          profile export (pick every reviews file at once). It stays in your browser. Nothing is posted: copy each draft, read it, and reply in Google.
         </p>
       </div>
 
@@ -147,7 +151,7 @@ export function GoogleReplyQueueView({ isPremium, businessName, onUpgrade }: Goo
           <div className="flex flex-wrap items-center gap-3 text-sm">
             <label className="inline-flex cursor-pointer items-center gap-1 font-semibold text-[#4E5E52]">
               <Upload size={15} /> Upload .csv or .json
-              <input type="file" accept=".csv,.json,text/csv,application/json" className="hidden" onChange={(e) => loadFile(e.target.files?.[0])} />
+              <input type="file" multiple accept=".csv,.json,text/csv,application/json" className="hidden" onChange={(e) => void loadFiles(e.target.files)} />
             </label>
             <button type="button" className="font-semibold text-slate-600 underline" onClick={() => setRaw(SAMPLE_CSV)}>
               Try the sample
